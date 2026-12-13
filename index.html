@@ -2786,7 +2786,9 @@ const SAMPLES = [
     html += '<div class="panel" id="panel3" role="tabpanel" aria-labelledby="tab3"' + (state.tab === 3 ? "" : " hidden") + '>' + p3 + '</div>';
     html += '<div class="panel" id="panel4" role="tabpanel" aria-labelledby="tab4"' + (state.tab === 4 ? "" : " hidden") + '>' + p4 + '</div>';
 
-    html += '<a class="ask-link" href="prompt:' + t.ko + ' 타입으로 살 립이랑 염색 색을 실제 제품으로 골라줘"><span>이 결과로 립·염색 더 물어보기</span><span class="ar">→</span></a>';
+    if (!/^https?:/i.test(location.href)) {
+      html += '<a class="ask-link" href="prompt:' + t.ko + ' 타입으로 살 립이랑 염색 색을 실제 제품으로 골라줘"><span>이 결과로 립·염색 더 물어보기</span><span class="ar">→</span></a>';
+    }
 
     html += '<div class="foot"><p>컬러 피크닉은 브라우저에서만 동작하는 진단 도구입니다. 업로드한 사진은 기기 밖으로 나가지 않으며 서버에 저장되지 않습니다.</p>' +
       '<p>측정은 얼굴 중앙의 피부 픽셀을 Lab 색공간으로 변환해 명도·채도·청탁도를 계산하고, 3문항으로 조명 편차를 보정합니다.</p>' +
@@ -2911,16 +2913,184 @@ const SAMPLES = [
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { toastEl.classList.remove("on"); }, 2600);
   }
+  function buildPDFFromJpegs(pages) {
+    /* pages: [{bytes: Uint8Array, w: number, h: number}] → A4(595.28×841.89pt) PDF Blob */
+    var enc = function (s) {
+      var a = new Uint8Array(s.length);
+      for (var i = 0; i < s.length; i++) a[i] = s.charCodeAt(i) & 255;
+      return a;
+    };
+    var objs = [], kids = [];
+    objs.push("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    objs.push(""); /* placeholder for 2 0 obj */
+    var nextId = 3;
+    pages.forEach(function (pg) {
+      var imgId = nextId++, contId = nextId++, pageId = nextId++;
+      kids.push(pageId + " 0 R");
+      var imgHead = enc(imgId + " 0 obj\n<< /Type /XObject /Subtype /Image /Width " + pg.w + " /Height " + pg.h +
+        " /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length " + pg.bytes.length + " >>\nstream\n");
+      var imgTail = enc("\nendstream\nendobj\n");
+      var imArr = new Uint8Array(imgHead.length + pg.bytes.length + imgTail.length);
+      imArr.set(imgHead, 0); imArr.set(pg.bytes, imgHead.length); imArr.set(imgTail, imgHead.length + pg.bytes.length);
+      objs.push(imArr);
+      var cmd = "q\n595.28 0 0 841.89 0 0 cm\n/Im0 Do\nQ\n";
+      objs.push(contId + " 0 obj\n<< /Length " + cmd.length + " >>\nstream\n" + cmd + "endstream\nendobj\n");
+      objs.push(pageId + " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /XObject << /Im0 " +
+        imgId + " 0 R >> >> /Contents " + contId + " 0 R >>\nendobj\n");
+    });
+    objs[1] = "2 0 obj\n<< /Type /Pages /Kids [" + kids.join(" ") + "] /Count " + kids.length + " >>\nendobj\n";
+    var parts = [enc("%PDF-1.4\n%\xFF\xFF\xFF\xFF\n")], offsets = [0], pos = parts[0].length;
+    objs.forEach(function (o) {
+      offsets.push(pos);
+      var b = typeof o === "string" ? enc(o) : o;
+      parts.push(b); pos += b.length;
+    });
+    var xrefPos = pos, xr = "xref\n0 " + (objs.length + 1) + "\n0000000000 65535 f \n";
+    for (var i = 1; i < offsets.length; i++) xr += ("0000000000" + offsets[i]).slice(-10) + " 00000 n \n";
+    xr += "trailer\n<< /Size " + (objs.length + 1) + " /Root 1 0 R >>\nstartxref\n" + xrefPos + "\n%%EOF";
+    parts.push(enc(xr));
+    return new Blob(parts, { type: "application/pdf" });
+  }
+  function wrapTextCanvas(ctx, txt, x, y, maxW, lh, maxLines) {
+    var words = String(txt || "").split(""), line = "", cy = y, count = 0;
+    for (var i = 0; i < words.length; i++) {
+      var test = line + words[i];
+      if (ctx.measureText(test).width > maxW && line) {
+        ctx.fillText(line, x, cy); cy += lh; count++;
+        if (maxLines && count >= maxLines) return cy;
+        line = words[i];
+      } else line = test;
+    }
+    if (line) { ctx.fillText(line, x, cy); cy += lh; }
+    return cy;
+  }
+  function renderReportPages() {
+    var t = TYPES[state.result.key], W = 1240, H = 1754;
+    var makePage = function () {
+      var c = document.createElement("canvas"); c.width = W; c.height = H;
+      var x = c.getContext("2d");
+      x.fillStyle = "#FFFDF9"; x.fillRect(0, 0, W, H);
+      x.strokeStyle = "#EFE1D8"; x.lineWidth = 3;
+      x.strokeRect(36, 36, W - 72, H - 72);
+      return { c: c, x: x };
+    };
+    var jpegBytes = function (cv) {
+      var du = cv.toDataURL("image/jpeg", 0.9);
+      var bin = atob(du.split(",")[1]);
+      var arr = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      return { bytes: arr, w: W, h: H };
+    };
+    /* 1페이지: 진단 요약 + 명도/채도/청탁 + 24색 팔레트 */
+    var p1 = makePage(), x = p1.x;
+    x.fillStyle = "#E86D82"; x.font = "700 26px Pretendard, sans-serif";
+    x.fillText("COLOR PICNIC · MY PERSONAL COLOR REPORT", 76, 102);
+    x.fillStyle = "#3B2E2A"; x.font = "800 66px Pretendard, sans-serif";
+    x.fillText(t.ko, 76, 184);
+    x.fillStyle = "#8C756E"; x.font = "600 28px Pretendard, sans-serif";
+    x.fillText(t.en + "  ·  정합도 " + state.result.conf + "점", 76, 228);
+    x.fillStyle = "#FFF4F1"; x.fillRect(76, 260, W - 152, 124);
+    x.fillStyle = "#4A3B36"; x.font = "600 25px Pretendard, sans-serif";
+    wrapTextCanvas(x, "“" + t.mood + "” — " + t.desc, 104, 306, W - 208, 36, 2);
+
+    x.fillStyle = "#3B2E2A"; x.font = "800 32px Pretendard, sans-serif";
+    x.fillText("내 피부 3축 분석 (명도 · 채도 · 청탁)", 76, 444);
+    var ax = (state.result && state.result.axis) || t.axis;
+    [["명도 (밝기)", ax.light], ["채도 (선명함)", ax.chroma], ["청탁 (맑기)", ax.warm]].forEach(function (m, idx) {
+      var yy = 492 + idx * 74;
+      x.fillStyle = "#4A3B36"; x.font = "700 25px Pretendard, sans-serif";
+      x.fillText(m[0], 76, yy);
+      x.fillStyle = "#F4EAE3"; x.fillRect(300, yy - 20, 740, 22);
+      x.fillStyle = "#E86D82"; x.fillRect(300, yy - 20, Math.round(740 * Math.max(5, Math.min(98, m[1])) / 100), 22);
+      x.fillStyle = "#3B2E2A"; x.font = "700 25px Pretendard, sans-serif";
+      x.fillText(String(Math.round(m[1])), 1068, yy);
+    });
+
+    x.fillStyle = "#3B2E2A"; x.font = "800 32px Pretendard, sans-serif";
+    x.fillText("BEST 12색 & 피해야 할 WORST 12색", 76, 754);
+    var pal24 = [].concat(pickBest(t).slice(0, 12), pickWorst(t).slice(0, 12));
+    pal24.forEach(function (col, idx) {
+      var colIdx = idx % 6, rowIdx = Math.floor(idx / 6);
+      var bx = 76 + colIdx * 184, by = 786 + rowIdx * 158;
+      x.fillStyle = col[0]; x.fillRect(bx, by, 166, 98);
+      x.strokeStyle = idx >= 12 ? "rgba(216,74,98,.35)" : "rgba(59,46,42,.12)"; x.lineWidth = 2; x.strokeRect(bx, by, 166, 98);
+      x.fillStyle = idx >= 12 ? "#9E3B4C" : "#3B2E2A"; x.font = "700 20px Pretendard, sans-serif";
+      x.fillText(String(col[1]).slice(0, 9), bx, by + 124);
+      x.fillStyle = "#8C756E"; x.font = "500 17px monospace";
+      x.fillText(col[0], bx, by + 146);
+    });
+
+    x.fillStyle = "#3B2E2A"; x.font = "800 32px Pretendard, sans-serif";
+    x.fillText("피해야 할 색 · 헤어 · 코디 키워드", 76, 1468);
+    x.fillStyle = "#5B4A44"; x.font = "500 24px Pretendard, sans-serif";
+    var hairNames = (t.hair && t.hair.rec) ? t.hair.rec.map(function (h) { return h[1]; }).join(", ") : "";
+    var fabNames = (t.extra && t.extra.fabric) ? t.extra.fabric.join(", ") : "";
+    var jewText = (t.extra && t.extra.jewelry) ? t.extra.jewelry : "";
+    wrapTextCanvas(x, "헤어 추천: " + hairNames, 76, 1516, W - 152, 34, 2);
+    wrapTextCanvas(x, "소재·주얼리: " + fabNames + " · " + jewText, 76, 1592, W - 152, 34, 2);
+    x.fillStyle = "#A08B84"; x.font = "500 20px Pretendard, sans-serif";
+    x.fillText("컬러 피크닉 · 이 리포트에는 올리브영 쇼핑 큐레이터 추천 제품이 포함되어 있습니다. (1/2)", 76, 1688);
+
+    /* 2페이지: 올리브영 13종 제품 리스트 */
+    var p2 = makePage(), x2 = p2.x;
+    x2.fillStyle = "#E86D82"; x2.font = "700 26px Pretendard, sans-serif";
+    x2.fillText("OLIVE YOUNG CURATOR · MAKEUP RECIPE (13 PICKS)", 76, 102);
+    x2.fillStyle = "#3B2E2A"; x2.font = "800 48px Pretendard, sans-serif";
+    x2.fillText(t.ko + " · 올리브영 추천 13종", 76, 168);
+    x2.fillStyle = "#6E5A54"; x2.font = "500 22px Pretendard, sans-serif";
+    x2.fillText("이 포스팅은 올리브영 쇼핑 큐레이터 활동의 일환으로, 구매 시 일정 금액의 수수료를 제공받습니다.", 76, 208);
+
+    var prods = [
+      ["톤업·선", t.olive.sun[0]], ["베이스·쿠션", t.olive.base[0]],
+      ["립 베이스", t.olive.lip[0]], ["립 포인트", t.olive.lip[1]],
+      ["립밤·글로스", t.olive.lipcare[0]], ["블러셔 메인", t.olive.blush[0]],
+      ["블러셔 서브", t.olive.blush[1]], ["섀도우 메인", t.olive.eye[0]],
+      ["섀도우 서브", t.olive.eye[1]], ["아이라이너", t.olive.line[0]],
+      ["마스카라", t.olive.line[1]], ["하이라이터", t.olive.glow[0]],
+      ["염색 추천", t.olive.hair[0]]
+    ];
+    prods.forEach(function (row, idx) {
+      var yy = 248 + idx * 106;
+      x2.fillStyle = idx % 2 === 0 ? "#FFF8F5" : "#FFFFFF";
+      x2.fillRect(76, yy, W - 152, 96);
+      x2.strokeStyle = "#EFE1D8"; x2.lineWidth = 2; x2.strokeRect(76, yy, W - 152, 96);
+      var item = row[1];
+      x2.fillStyle = "#E86D82"; x2.font = "700 21px Pretendard, sans-serif";
+      x2.fillText(row[0] + " · " + item.brand, 98, yy + 36);
+      x2.fillStyle = "#3B2E2A"; x2.font = "800 25px Pretendard, sans-serif";
+      x2.fillText((item.name + " [" + item.shade + "]").slice(0, 44), 98, yy + 72);
+      x2.fillStyle = "#6E5A54"; x2.font = "700 22px Pretendard, sans-serif";
+      x2.textAlign = "right";
+      x2.fillText(item.price || "", W - 98, yy + 56);
+      x2.textAlign = "left";
+    });
+    x2.fillStyle = "#A08B84"; x2.font = "500 20px Pretendard, sans-serif";
+    x2.fillText("컬러 피크닉 · https://dailynew1010.github.io/color-picnic/ (2/2)", 76, 1688);
+    return buildPDFFromJpegs([jpegBytes(p1.c), jpegBytes(p2.c)]);
+  }
   function doPrint() {
-    toast("인쇄 창이 열리면 'PDF로 저장'을 선택하세요.");
+    if (!state.result) { toast("먼저 색 진단을 완료해 주세요."); return; }
+    toast("PDF 리포트를 만들고 있어요...");
     setTimeout(function () {
       try {
-        if (typeof window.print === "function") window.print();
-        else toast("이 화면에선 인쇄를 지원하지 않아요. 브라우저 메뉴에서 인쇄해 주세요.");
+        var blob = renderReportPages();
+        var fname = "컬러피크닉-" + TYPES[state.result.key].code.toLowerCase() + ".pdf";
+        var file = new File([blob], fname, { type: "application/pdf" });
+        if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+          navigator.share({ files: [file], title: "컬러 피크닉 · " + TYPES[state.result.key].ko }).catch(function () {});
+          return;
+        }
+        var url = URL.createObjectURL(blob);
+        var a = document.createElement("a");
+        a.href = url; a.download = fname;
+        document.body.appendChild(a); a.click(); document.body.removeChild(a);
+        setTimeout(function () { URL.revokeObjectURL(url); }, 15000);
+        toast("PDF 리포트가 준비됐어요!");
       } catch (e) {
-        toast("이 화면에선 인쇄를 지원하지 않아요. 브라우저 메뉴에서 인쇄해 주세요.");
+        if (typeof window.print === "function") window.print();
+        else toast("PDF 생성에 실패했어요. 브라우저 메뉴에서 인쇄를 이용해 주세요.");
       }
-    }, 320);
+    }, 60);
   }
   function shareText() {
     if (!state.result) return "컬러 피크닉에서 내 퍼스널컬러를 찾아봤어요.";
