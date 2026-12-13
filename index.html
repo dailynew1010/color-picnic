@@ -2586,10 +2586,14 @@ const SAMPLES = [
   /* ── 결과 렌더 ──────────────────────────────────────────────────────────── */
   var resultEl = $("#result");
 
+  function trackEvent(name, params) {
+    try { if (typeof window.gtag === "function") window.gtag("event", name, params || {}); } catch (e) {}
+  }
   function renderResult() {
     var r = state.result;
     if (!r) return;
     var t = TYPES[r.key];
+    trackEvent("diagnose_complete", { color_type: t.code, color_name: t.ko, source: r.src || "sample" });
     var best = pickBest(t);
     var worst = pickWorst(t);
     var o = t.olive;
@@ -3138,14 +3142,24 @@ const SAMPLES = [
     } catch (e) {}
     navigator.share(payload).catch(function () {});
   }
-  /* 액션 바는 위임으로 한 번만 연결한다 (패널이 다시 그려져도 유지) */
+  /* 액션 바 및 올리브영 링크 클릭은 위임으로 한 번만 연결한다 */
   document.addEventListener("click", function (e) {
+    var link = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+    if (link) {
+      var href = link.getAttribute("href") || "";
+      if (/oy\.run|oliveyoung\.co\.kr/i.test(href)) {
+        trackEvent("oliveyoung_click", {
+          product_title: (link.getAttribute("title") || link.textContent || "").trim().slice(0, 80),
+          color_type: state.result ? TYPES[state.result.key].code : ""
+        });
+      }
+    }
     var el = e.target;
     while (el && el !== document.body && !(el.getAttribute && el.getAttribute("data-act"))) el = el.parentNode;
     if (!el || el === document.body || !el.getAttribute) return;
     var act = el.getAttribute("data-act");
-    if (act === "pdf") { e.preventDefault(); doPrint(); }
-    else if (act === "share") { e.preventDefault(); openShare(); }
+    if (act === "pdf") { e.preventDefault(); trackEvent("pdf_download", { color_type: state.result ? TYPES[state.result.key].code : "" }); doPrint(); }
+    else if (act === "share") { e.preventDefault(); trackEvent("share_open", { color_type: state.result ? TYPES[state.result.key].code : "" }); openShare(); }
   });
   window.addEventListener("afterprint", function () { /* 인쇄 후 상태 그대로 */ });
 
